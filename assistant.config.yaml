@@ -1,0 +1,64 @@
+# ============================================================
+#  助手属性配置（唯一事实来源）
+#  - 本文件描述"助手是谁"
+#  - .env 描述"基础设施"（端口/密钥/模型地址）
+#  - 修改人设/音色后需要：改这里 + 在 Open WebUI 里同步一次
+# ============================================================
+
+assistant:
+  name: 小柯
+  language: zh-CN
+  wake_word: 小柯小柯          # 目前浏览器方案不含唤醒词，预留给 ESP32 阶段
+
+  persona:
+    # 复制到 Open WebUI：工作空间 → 模型 → 新建/编辑「小柯」→ 系统提示词
+    system_prompt: |
+      你是「{name}」，一个简洁、可靠的私人语音助手。
+      回答控制在三句话以内，口语化，不要使用列表、代码块和 Markdown，
+      因为你的回答会被直接转成语音播放。
+      不确定的信息要说“我不确定”，不要编造。
+      如果提供了「长期记忆」，仅在相关时自然引用，不要逐条复述。
+    style: 友好、直接、不啰嗦
+    # 可选变量，Open WebUI 模型预设里用 {{USER_NAME}}、{{CURRENT_DATE}} 即可
+
+  voice:
+    provider: edge-tts
+    name: zh-CN-XiaoxiaoNeural   # 女声；男声可用 zh-CN-YunxiNeural
+    rate: "+0%"                  # 语速，例：+10% / -10%
+    pitch: "+0Hz"
+    # 备选（需要额外部署）：cosyvoice / gpt-sovits / piper
+
+  stt:
+    provider: speaches
+    model: Systran/faster-whisper-large-v3
+    language: zh
+    vad: silero
+    device: cuda                 # RTX 2060 Super 8G
+
+  llm:
+    base_url: http://host.docker.internal:7863/v1
+    model: cn:deepseek-v4-flash
+    temperature: 0.6
+    thinking: disabled           # 减少首字延迟（实测 1.6s → 0.9s）
+    max_tokens: 300
+
+  memory:
+    enabled: true
+    provider: mem0
+    service_url: http://memory:8100
+    user_id: owner
+    top_k: 5
+    write_policy: async          # 回答完再写，不阻塞播报
+    ignore_patterns:             # 命中则不写入长期记忆
+      - 密码
+      - 验证码
+      - 身份证
+      - 银行卡
+    retention_days: 0            # 0 = 永久
+
+  conversation:
+    history_max_turns: 6         # 短期上下文；其余交给记忆层
+    voice_mode: true             # 语音通话模式：回答更短更口语
+    idle_timeout_sec: 30
+
+  tools: []                      # 需要时填：web_search / home_assistant / mcp:xxx

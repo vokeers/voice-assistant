@@ -1,0 +1,109 @@
+name: voice-assistant
+
+# 语音助手全家桶
+#   浏览器/耳机  <->  open-webui (3000)
+#                      |- speaches (8000)   STT, faster-whisper on GPU
+#                      |- tts-edge (8200)   中文 TTS, edge-tts
+#                      |- memory   (8100)   mem0 长期记忆 + 本地向量
+#                      '- WorkBuddy 网关 (host:7863)  LLM
+
+services:
+  open-webui:
+    image: ghcr.io/open-webui/open-webui:main
+    container_name: va-open-webui
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:3000:8080"
+    environment:
+      TZ: Asia/Shanghai
+      # ---- 大模型：复用宿主机的 WorkBuddy 网关 ----
+      OPENAI_API_BASE_URL: ${LLM_BASE_URL}
+      OPENAI_API_KEY: ${LLM_API_KEY}
+      ENABLE_OLLAMA_API: "false"
+      # ---- 内置记忆（轻量兜底）----
+      ENABLE_MEMORIES: "true"
+      ENABLE_MEMORY_SYSTEM_CONTEXT: "true"
+      # ---- STT：speaches ----
+      AUDIO_STT_ENGINE: openai
+      AUDIO_STT_OPENAI_API_BASE_URL: http://speaches:8000/v1
+      AUDIO_STT_OPENAI_API_KEY: none
+      AUDIO_STT_MODEL: ${STT_MODEL}
+      # ---- TTS：edge-tts 兼容层 ----
+      AUDIO_TTS_ENGINE: openai
+      AUDIO_TTS_OPENAI_API_BASE_URL: http://tts-edge:8200/v1
+      AUDIO_TTS_OPENAI_API_KEY: none
+      AUDIO_TTS_MODEL: tts-1
+      AUDIO_TTS_VOICE: ${TTS_VOICE}
+      AUDIO_TTS_SPLIT_ON: punctuation
+    volumes:
+      - open-webui-data:/app/backend/data
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      speaches:
+        condition: service_started
+      tts-edge:
+        condition: service_started
+      memory:
+        condition: service_started
+
+  speaches:
+    image: ghcr.io/speaches-ai/speaches:latest-cuda-12.6.3
+    container_name: va-speaches
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8000:8000"
+    environment:
+      HF_HUB_CACHE: /home/ubuntu/.cache/huggingface/hub
+      HF_HUB_ENABLE_HF_TRANSFER: "0"
+      HF_ENDPOINT: ${HF_ENDPOINT}
+      HF_HUB_OFFLINE: "1"
+    volumes:
+      - ./models/hf-cache:/home/ubuntu/.cache/huggingface/hub
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+
+  tts-edge:
+    build:
+      context: ./services/tts-edge
+    image: voice-assistant/tts-edge:latest
+    container_name: va-tts-edge
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8200:8200"
+    environment:
+      TZ: Asia/Shanghai
+      DEFAULT_VOICE: ${TTS_VOICE}
+
+  memory:
+    build:
+      context: ./services/memory
+    image: voice-assistant/memory:latest
+    container_name: va-memory
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8100:8100"
+    environment:
+      TZ: Asia/Shanghai
+      MEM0_LLM_BASE_URL: ${LLM_BASE_URL}
+      MEM0_LLM_API_KEY: ${LLM_API_KEY}
+      MEM0_LLM_MODEL: ${LLM_MODEL}
+      MEM0_EMBEDDER_MODEL: ${EMBEDDER_MODEL}
+      MEM0_QDRANT_PATH: /data/qdrant
+      MEM0_DEFAULT_TOP_K: "5"
+      HF_ENDPOINT: ${HF_ENDPOINT}
+      HF_HUB_ENABLE_HF_TRANSFER: "0"
+    volumes:
+      - memory-data:/data
+      - ./models:/models:ro
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+volumes:
+  open-webui-data:
+  memory-data:
