@@ -1,0 +1,275 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>TTS 流式播放测试 · 小柯</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 28px 22px 60px;
+    font-family: "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
+    background: #0d1117; color: #e6edf3; max-width: 900px; margin-inline: auto;
+  }
+  h1 { font-size: 20px; margin: 0 0 6px; }
+  .hint { color: #8b949e; font-size: 13px; margin: 0 0 18px; line-height: 1.6; }
+  .hint code { background: #161b22; padding: 1px 5px; border-radius: 4px; color: #79c0ff; }
+  .row { display: flex; gap: 14px; flex-wrap: wrap; align-items: center; margin-bottom: 12px; }
+  label { font-size: 13px; color: #8b949e; display: flex; gap: 8px; align-items: center; }
+  select, textarea, button, input[type=range] {
+    font-family: inherit; font-size: 14px; color: #e6edf3;
+    background: #161b22; border: 1px solid #30363d; border-radius: 8px; padding: 8px 10px;
+  }
+  textarea { width: 100%; min-height: 92px; resize: vertical; line-height: 1.6; }
+  button { cursor: pointer; transition: .15s; }
+  button:hover { border-color: #58a6ff; color: #58a6ff; }
+  button.primary { background: #1f6feb; border-color: #1f6feb; color: #fff; }
+  button.primary:hover { background: #388bfd; color: #fff; }
+  #stop { margin-left: auto; }
+  audio { width: 100%; margin: 16px 0 6px; }
+  table { border-collapse: collapse; width: 100%; font-size: 13px; margin-top: 6px; }
+  td { padding: 7px 10px; border-bottom: 1px solid #21262d; }
+  td:first-child { color: #8b949e; width: 42%; }
+  td:last-child { font-variant-numeric: tabular-nums; }
+  #log {
+    margin-top: 16px; padding: 12px; background: #010409; border: 1px solid #21262d;
+    border-radius: 8px; font-size: 12px; line-height: 1.7; color: #7ee787;
+    max-height: 180px; overflow: auto; white-space: pre-wrap;
+  }
+</style>
+</head>
+<body>
+  <h1>TTS 流式播放测试</h1>
+  <p class="hint">
+    服务端 <code>edge-tts</code> 边合成边下发 mp3（<code>Transfer-Encoding: chunked</code>）。
+    「渐进播放」= <code>&lt;audio src&gt;</code> 直接吃流；「MSE」= 手动 append 并记录首包/出声时序；
+    「整段播放」= 先收完整个 Blob 再播，用作延迟对照。
+  </p>
+
+  <div class="row">
+    <label>音色 <select id="voice"></select></label>
+    <label>语速 <input id="speed" type="range" min="0.5" max="2" step="0.05" value="1" /><span id="speedVal">1.00x</span></label>
+  </div>
+
+  <textarea id="text">你好，我是小柯。这是一段专门用来测试流式播放的文字。正常情况下，你应该在第一个字合成完之后就听到声音，而不是等整段音频全部下载完毕才开始播放。现在请你留意一下，声音是不是来得比之前更快了？</textarea>
+
+  <div class="row">
+    <button id="btnProgressive" class="primary">渐进播放（&lt;audio src&gt;）</button>
+    <button id="btnMse">流式播放（MSE 计时）</button>
+    <button id="btnFull">整段播放（对照）</button>
+    <button id="stop">停止</button>
+  </div>
+
+  <audio id="audio" controls preload="none"></audio>
+
+  <table>
+    <tr><td>模式</td><td id="m-mode">—</td></tr>
+    <tr><td>首包到达（服务端开始出声）</td><td id="m-first">—</td></tr>
+    <tr><td>实际开始播放</td><td id="m-play">—</td></tr>
+    <tr><td>音频全部接收</td><td id="m-done">—</td></tr>
+    <tr><td>已接收字节</td><td id="m-bytes">—</td></tr>
+  </table>
+
+  <pre id="log"></pre>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const audio = $('audio');
+let t0 = 0;
+let abortCtl = null;
+let objectUrl = null;
+
+function log(msg) {
+  const el = $('log');
+  el.textContent += `[${new Date().toLocaleTimeString('zh-CN', { hour12: false })}] ${msg}\n`;
+  el.scrollTop = el.scrollHeight;
+}
+
+function metric(id, value) { $(id).textContent = value; }
+
+function resetMetrics(mode) {
+  metric('m-mode', mode);
+  ['m-first', 'm-play', 'm-done', 'm-bytes'].forEach((id) => metric(id, '—'));
+  t0 = performance.now();
+}
+
+function elapsed() { return Math.round(performance.now() - t0); }
+
+function streamUrl() {
+  const q = new URLSearchParams({
+    text: $('text').value.trim(),
+    voice: $('voice').value,
+    speed: $('speed').value,
+    _: Date.now(),
+  });
+  return `/v1/audio/speech/stream?${q.toString()}`;
+}
+
+function stopAll() {
+  if (abortCtl) { try { abortCtl.abort(); } catch (e) {} abortCtl = null; }
+  audio.pause();
+  audio.removeAttribute('src');
+  try { audio.load(); } catch (e) {}
+  if (objectUrl) { URL.revokeObjectURL(objectUrl); objectUrl = null; }
+}
+
+/* ---------- 模式 1：渐进播放（浏览器原生边下边播） ---------- */
+function playProgressive() {
+  stopAll();
+  resetMetrics('渐进播放（<audio src>）');
+  const url = streamUrl();
+  audio.src = url;
+  audio.play().catch((e) => log('自动播放被拦截：' + e.message));
+
+  const onPlaying = () => {
+    audio.removeEventListener('playing', onPlaying);
+    metric('m-play', elapsed() + ' ms');
+    const entry = performance.getEntriesByName(url).pop();
+    if (entry && entry.responseStart > 0) {
+      metric('m-first', Math.round(entry.responseStart - entry.requestStart) + ' ms（Resource Timing）');
+    }
+    log('开始出声：' + elapsed() + ' ms');
+  };
+  audio.addEventListener('playing', onPlaying);
+  audio.addEventListener('ended', () => {
+    metric('m-done', elapsed() + ' ms');
+    log('播放结束：' + elapsed() + ' ms');
+  }, { once: true });
+}
+
+/* ---------- 模式 2：MSE 手动 append（可测首包 / 出声 / 收完） ---------- */
+async function playMse() {
+  stopAll();
+  resetMetrics('MSE 流式');
+  const url = streamUrl();
+
+  if (!window.MediaSource || !MediaSource.isTypeSupported('audio/mpeg')) {
+    log('当前浏览器不支持 MSE(audio/mpeg)，自动降级为渐进播放');
+    return playProgressive();
+  }
+
+  abortCtl = new AbortController();
+  let resp;
+  try {
+    resp = await fetch(url, { signal: abortCtl.signal });
+  } catch (e) {
+    log('请求被中断：' + e.message);
+    return;
+  }
+  if (!resp.ok || !resp.body) { log('请求失败：HTTP ' + resp.status); return; }
+
+  const ms = new MediaSource();
+  objectUrl = URL.createObjectURL(ms);
+  audio.src = objectUrl;
+  await new Promise((resolve) => ms.addEventListener('sourceopen', resolve, { once: true }));
+
+  let sb;
+  try {
+    sb = ms.addSourceBuffer('audio/mpeg');
+  } catch (e) {
+    log('addSourceBuffer 失败，降级为渐进播放：' + e.message);
+    return playProgressive();
+  }
+
+  const append = (chunk) => new Promise((resolve) => {
+    const done = () => { sb.removeEventListener('updateend', done); resolve(); };
+    sb.addEventListener('updateend', done);
+    try { sb.appendBuffer(chunk); } catch (e) { sb.removeEventListener('updateend', done); log('appendBuffer 失败：' + e.message); resolve(); }
+  });
+
+  const reader = resp.body.getReader();
+  let bytes = 0;
+  let started = false;
+
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (bytes === 0) {
+        metric('m-first', elapsed() + ' ms');
+        log('首包到达：' + elapsed() + ' ms');
+      }
+      bytes += value.length;
+      metric('m-bytes', (bytes / 1024).toFixed(1) + ' KB');
+      await append(value);
+      if (!started) {
+        started = true;
+        audio.play()
+          .then(() => {
+            metric('m-play', elapsed() + ' ms');
+            log('开始出声：' + elapsed() + ' ms（此时音频尚未接收完）');
+          })
+          .catch((e) => log('播放失败：' + e.message));
+      }
+    }
+    metric('m-done', elapsed() + ' ms');
+    log('音频接收完毕：' + elapsed() + ' ms，共 ' + (bytes / 1024).toFixed(1) + ' KB');
+    if (ms.readyState === 'open' && !sb.updating) { try { ms.endOfStream(); } catch (e) {} }
+  } catch (e) {
+    log('读取流中断：' + e.message);
+  }
+}
+
+/* ---------- 模式 3：整段播放（对照基线） ---------- */
+async function playFull() {
+  stopAll();
+  resetMetrics('整段播放（对照）');
+  abortCtl = new AbortController();
+  let blob;
+  try {
+    const resp = await fetch('/v1/audio/speech', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        input: $('text').value.trim(),
+        voice: $('voice').value,
+        speed: Number($('speed').value),
+        stream: false,
+      }),
+      signal: abortCtl.signal,
+    });
+    if (!resp.ok) { log('请求失败：HTTP ' + resp.status); return; }
+    blob = await resp.blob();
+  } catch (e) {
+    log('请求被中断：' + e.message);
+    return;
+  }
+  metric('m-done', elapsed() + ' ms');
+  metric('m-bytes', (blob.size / 1024).toFixed(1) + ' KB');
+  log('整段接收完毕：' + elapsed() + ' ms，共 ' + (blob.size / 1024).toFixed(1) + ' KB');
+
+  objectUrl = URL.createObjectURL(blob);
+  audio.src = objectUrl;
+  try {
+    await audio.play();
+    metric('m-play', elapsed() + ' ms');
+    log('开始出声：' + elapsed() + ' ms');
+  } catch (e) {
+    log('播放失败：' + e.message);
+  }
+}
+
+/* ---------- 初始化 ---------- */
+async function loadVoices() {
+  try {
+    const resp = await fetch('/v1/audio/voices');
+    const data = await resp.json();
+    $('voice').innerHTML = data.data.map((v) => `<option>${v.id}</option>`).join('');
+    $('voice').value = 'zh-CN-XiaoxiaoNeural';
+  } catch (e) {
+    log('音色列表加载失败：' + e.message);
+  }
+}
+
+$('btnProgressive').onclick = playProgressive;
+$('btnMse').onclick = playMse;
+$('btnFull').onclick = playFull;
+$('stop').onclick = () => { stopAll(); log('已停止'); };
+$('speed').oninput = (e) => { $('speedVal').textContent = Number(e.target.value).toFixed(2) + 'x'; };
+
+loadVoices();
+log('页面就绪。建议先点「整段播放（对照）」记录基线延迟，再点「渐进播放」对比。');
+</script>
+</body>
+</html>

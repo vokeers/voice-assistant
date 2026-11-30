@@ -104,7 +104,45 @@ docker compose ps
 3. 跨轮提问「我最喜欢什么运动？」→ 检索到「游泳 / 西湖边跑步」→ 正确回答并**播报**
 4. Open WebUI 内验证：`小柯` 回复「你最喜欢的运动是游泳。」（记忆注入生效，回复后 `POST /add` 已异步落库）
 
-## 5. 重建 / 迁移时的初始化清单
+## 5. TTS 流式播放
+
+edge-tts 是「边合成边推流」的：音频块到达即可播放，不必等整段合成完。`tts-edge` 为此提供三种接口：
+
+| 接口 | 用途 |
+|---|---|
+| `POST /v1/audio/speech` + `{"stream": true}` | OpenAI 兼容的流式调用 |
+| `GET /v1/audio/speech/stream?text=&voice=&speed=` | 直接塞进 `<audio src>`，浏览器渐进播放 |
+| `POST /v1/audio/speech/ticket` → `GET /v1/audio/speech/stream/{id}` | 纯 ASCII 短地址，规避 WPF MediaPlayer / 老播放器无法处理中文百分号编码的问题 |
+
+演示页：<http://127.0.0.1:8200/player/> —— 三种模式对比（渐进播放 / MSE 手动 append / 整段基线），实时显示首包、出声、收完时间。
+
+### 实测（中位数，各 3 次采样）
+
+| 文本 | 流式首包 | 流式收完 | 整段端点可播 | 提前量 |
+|---|---|---|---|---|
+| 24 字 | 1511 ms | 1991 ms | 1290 ms | 基本为 0（短文本服务端一次性突发下发） |
+| 114 字 | 918 ms | 1535 ms | 2009 ms | **1091 ms** |
+
+真实播放（MediaPlayer + 本机扬声器，票据 URL）：**首次出声 1274 ms**，27 s 音频完整播完。
+
+### 结论与边界
+
+- **下限在微软服务端**：每次请求固定约 1.1 s 才开始回音频（实测 DNS 6 ms、TCP 3 ms、TLS 212 ms，其余是服务端排队 + 首段合成）。
+- 因此流式收益 = 「首包 → 收完」的时间差：短句几乎为 0，长回复可达 1 s 以上。
+- 并发切句合成**实测更差**（3 句并发首块 916 / 1559 / 2763 ms，抖动放大），未采用。
+- Open WebUI 前端是「拿到完整 Blob 再播」，服务端流式不改变它的行为；它靠 `AUDIO_TTS_SPLIT_ON=punctuation` 按句合成，属「准流式」。要真流式出声，用 `/player/` 或自建客户端。
+- 想进一步压低首声，应换**本地 GPU TTS**（ChatTTS / CosyVoice2 / IndexTTS），首声可到 200~400 ms；代价是显存（whisper-large-v3 已占 4.9 GB）。
+
+### 验证脚本
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\test-tts-stream.ps1 -Play
+```
+
+- 流式 / 整段各采样 3 次取中位数，输出首包、收完、提前量
+- `-Play` 会先创建票据，再用本机扬声器真实播放流式地址，打印首次出声时间
+
+## 6. 重建 / 迁移时的初始化清单
 
 镜像与模型准备好之后，下列初始化已经在本机做过；换机器时按顺序执行：
 
@@ -127,7 +165,7 @@ POST http://127.0.0.1:3000/api/v1/models/create
   "params": { "system": "...", "temperature": 0.6 } }
 ```
 
-## 6. 踩坑记录（都已修复）
+## 7. 踩坑记录（都已修复）
 
 1. **Docker Hub 拉取超时**：`python:3.11-slim` 改用 `docker.m.daocloud.io/library/python:3.11-slim` 后本地打 tag。
 2. **容器直连 HuggingFace 被 TLS 重置**：宿主机可访问，改为「宿主机下载 → 挂载进容器」。
@@ -137,10 +175,13 @@ POST http://127.0.0.1:3000/api/v1/models/create
 6. **speaches 无法在线安装模型**：预置 HF 缓存目录 + `HF_HUB_OFFLINE=1`，直接按模型 ID 调用即可。
 7. **PowerShell 5.1 中文脚本乱码**：脚本必须保存为 **UTF-8 with BOM**；调用网关 JSON 要按 UTF-8 手动解码（响应不带 charset）。
 8. **Open WebUI 调 TTS 返回 422**：它的请求里 `speed` 可能为 `null`，TTS 服务已改为宽松解析（`input`/`text` 都接受）。
+9. **Dockerfile 只 `COPY main.py` 导致 `/player` 404**：`tts-edge` 构建需额外 `COPY static ./static`。
+10. **WPF `MediaPlayer.Open()` 后立刻 `Play()` 对网络源无效**：需等约 400 ms 再 `Play()`，否则 `Position` 一直为 0。
+11. **MediaPlayer 打不开含中文百分号编码的 URL**（`hasAudio=False`）：改用票据接口换成纯 ASCII 短地址即可；纯 ASCII 长 URL（584 字符）反而正常。
 
-## 7. 已知限制与下一步
+## 8. 已知限制与下一步
 
 - **浏览器交互**：目前是网页语音通话，需要打开页面；想要“喊一声就应”需要 ESP32 语音盒子（小智）或刷 Open-XiaoAI。
-- **延迟**：一轮约 4~5 秒（STT+LLM+TTS）。下一步可做 TTS 流式播放（按句合成边播）、STT 换 medium/turbo 模型。
+- **延迟**：一轮约 4~5 秒（STT+LLM+TTS）。TTS 已支持流式播放（见第 5 节），但首声下限仍是 edge-tts 的约 1.1 s 服务端启动开销；要再快需换本地 GPU TTS。STT 可换 medium/turbo 模型。
 - **唤醒词**：网页端没有唤醒词；`assistant.config.yaml` 里的 `wake_word` 是为第二阶段预留。
 - **安全**：服务只绑定 `127.0.0.1`；`.env` 含密钥，已被 `.gitignore` 排除。
